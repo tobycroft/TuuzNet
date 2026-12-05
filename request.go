@@ -28,10 +28,15 @@ var dialer = &net.Dialer{
 	//DualStack: true,
 
 }
-var transport = &http.Transport{
-	DialContext:  dialer.DialContext,
-	MaxIdleConns: 100,
-	//Dial:         dialer.Dial,
+
+// newTransport 为每个请求创建独立的 Transport。
+// 旧实现使用包级单例，getTransport() 会把 TLSClientConfig / DialContext 等写回它：
+// 一次 AllowInsecure() 或 ProxySocks5() 会污染全进程后续请求，且并发写构成 data race。
+func newTransport() *http.Transport {
+	return &http.Transport{
+		DialContext:  dialer.DialContext,
+		MaxIdleConns: 100,
+	}
 }
 
 func (r *Curl) newRequest() *Curl {
@@ -39,7 +44,7 @@ func (r *Curl) newRequest() *Curl {
 	req.SetTimeout(30)
 	req.SetHeaders(map[string]string{})
 	req.SetCookies(map[string]string{})
-	req.Transport(transport)
+	req.Transport(newTransport())
 	r.request = &req
 	return r
 }
@@ -100,7 +105,9 @@ func (r *request) ProxySocks5(network, addr string, proxyAUTH *proxy.Auth) *requ
 		log.Println("ProxyErr:", err)
 		return r
 	}
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	// 旧实现直接写包级 transport，会让所有后续请求都走这个 socks5 代理；
+	// 改为只影响当前 request 实例。
+	r.dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return dl.Dial(network, addr)
 	}
 	return r
@@ -117,27 +124,29 @@ func (r *request) Debug(v bool) *request {
 	return r
 }
 
-// Get transport
+// getTransport 返回本请求专属的 Transport。
+// 即使调用方通过 Transport() 注入了共享实例，也先 clone 再修改，避免污染其他请求。
 func (r *request) getTransport() http.RoundTripper {
 	if r.transport == nil {
 		return http.DefaultTransport
 	}
 
-	r.transport.DisableKeepAlives = r.disableKeepAlives
+	tr := r.transport.Clone()
+	tr.DisableKeepAlives = r.disableKeepAlives
 
 	if r.tlsClientConfig != nil {
-		r.transport.TLSClientConfig = r.tlsClientConfig
+		tr.TLSClientConfig = r.tlsClientConfig.Clone()
 	}
 
 	if r.proxy != nil {
-		r.transport.Proxy = r.proxy
+		tr.Proxy = r.proxy
 	}
 
 	if r.dialer != nil {
-		r.transport.DialContext = r.dialer
+		tr.DialContext = r.dialer
 	}
 
-	return http.RoundTripper(r.transport)
+	return tr
 }
 
 // Build client
