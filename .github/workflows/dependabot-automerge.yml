@@ -1,0 +1,105 @@
+name: Dependabot auto-merge and release
+
+# pull_request_target is required to get a token that can merge and push tags.
+# This job never checks out or executes the PR's code: it only reads metadata
+# via the API, waits for CI on the PR's own head SHA, then merges. Only after
+# the merge succeeds does it check out the updated master to create the tag.
+on: pull_request_target
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# Serialize releases so two concurrent Dependabot PRs cannot claim the same
+# patch version number.
+concurrency:
+  group: dependabot-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip major updates
+        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
+        run: echo "::notice::Major version bump, leaving this PR for manual review."
+
+      # Only waits for the CI workflow by name. Waiting on every check would
+      # deadlock, because this job is itself a check on the same PR.
+      - name: Wait for CI
+        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for _ in $(seq 1 120); do
+            state=$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA" \
+              --jq '[.workflow_runs[] | select(.name == "CI")] | if length == 0 then "pending" else .[0].status + "/" + (.[0].conclusion // "none") end')
+            case "$state" in
+              completed/success)
+                echo "CI passed"
+                exit 0
+                ;;
+              completed/*)
+                echo "::error::CI finished as $state"
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          echo "::error::Timed out waiting for CI"
+          exit 1
+
+      - name: Merge
+        id: merge
+        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --squash --delete-branch "$PR_URL"
+
+      - name: Checkout updated master
+        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Compute next patch version
+        id: version
+        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+        run: |
+          latest=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          if [ -z "$latest" ]; then
+            echo "::error::No semantic version tag found"
+            exit 1
+          fi
+          major=$(echo "$latest" | cut -d. -f1)
+          minor=$(echo "$latest" | cut -d. -f2)
+          patch=$(echo "$latest" | cut -d. -f3)
+          next="${major}.${minor}.$((patch + 1))"
+          echo "tag=$next" >> "$GITHUB_OUTPUT"
+          echo "::notice::Previous release $latest, next release $next"
+
+      - name: Create release tag
+        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch --force origin master
+          git checkout master
+          git reset --hard origin/master
+          git tag -a "$TAG" -m "Release fix $TAG"
+          git push origin "$TAG"
+          echo "::notice::Created annotated tag $TAG"
